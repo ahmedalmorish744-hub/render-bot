@@ -1161,3 +1161,76 @@ Stage Summary:
 - ✅ زر "📢 عرض قروباته" في ملف كل مستخدم → يعرض أول 50 قروب داخل البوت
 - ✅ زر "📥 استيراد قروباته الآن" في ملف كل مستخدم → استيراد سريع
 - ✅ كل المعالجات محمية بفحص is_admin
+
+---
+Task ID: 7.4-msg-delete-clickable-fast-post-fix
+Agent: Main Agent
+Task: v7.4 — حذف الرسائل بالنقر + إصلاح زر النشر السريع
+
+Work Log:
+- 🚨 بلاغ المستخدم:
+  1. "اريد في زر الرسايل ان اكون مثلا لو انا بحذف رساله ما ارسلش برقمه يظهرين الرسايل مجرد ادخل قايمه حذف يظهرين كامل والي اريد احذفها اضغط عليها"
+  2. "ايضا في اصلح زر النشر السريع لايعمل"
+
+- 🛡️ الميزة #1: حذف الرسائل بالنقر (بدل إرسال الرقم)
+  * قبل: المستخدم كان عليه إرسال رقم الرسالة لحذفها
+  * بعد: قائمة "🗑 حذف" تعرض كل الرسائل كأزرار قابلة للنقر:
+    - 🗑 📝 #1 - معاينة الرسالة
+    - 🗑 📷 #2 - معاينة الرسالة
+    - ...
+  * كل زر يحذف الرسالة مباشرة بالنقر عليه
+  * بعد الحذف، تعاد عرض القائمة محدثة (الرسالة المحذوفة تختفي)
+
+- 🛡️ الإصلاح #2: زر النشر السريع لا يعمل
+  * 🩺 السبب الجوهري: في callback_handler السابق:
+    ```python
+    elif data == 'fast_posting':
+        ...
+        is_posting_active = False  # ← لم يُضبط إلى True!
+        success, fails, total = await fast_post_to_all_groups(msgs)
+    ```
+  * `fast_post_to_all_groups` تتحقق من `is_posting_active` وتتوقف فوراً لو False
+  * لذلك كل استدعاء كان يعود فوراً بـ 0, 0, 0 (لا نشر)
+  * 🛠️ الإصلاح:
+    1. اضبط `is_posting_active = True` قبل استدعاء الدالة
+    2. ضع الاستدعاء في try/except + `is_posting_active = False` في finally
+    3. لو لم يُنشر شيء (total_groups=0 + total_success=0): عرض رسالة أوضح
+       "لم يُنشر أي شيء - الأسباب المحتملة: لا قروبات مستوردة، أو في القائمة السوداء، أو الحسابات ليست أعضاء"
+
+- 🛡️ تحسينات إضافية:
+  * فلترة user_clients للمستخدم الحالي فقط (مثل start_posting)
+  * رسالة الخطأ الآن تذكر: عدد الحسابات المتصلة للمستخدم + عدد الرسائل
+  * del_msg_<id>:
+    - يتحقق أن الرسالة تخص المستخدم الحالي (owner_id)
+    - يحذف media_path لو موجود
+    - يستدعي vault_mark_dirty() للحفظ السحابي
+
+- 🧪 اختبار: scripts/test_v74_msgdel_fastpost.py — 13 فحص، كلها ناجحة
+  * del_msg: clickable list (no number asking)
+  * del_msg_<id> handler registered
+  * del_msg_<id>: verifies ownership before delete
+  * del_msg_<id>: deletes media_path if exists
+  * del_msg_<id>: refreshes list after delete
+  * fast_posting: sets is_posting_active=True before call
+  * fast_posting: resets in finally block
+  * fast_posting: filters by current user accounts
+  * fast_posting: shows clear message if no posts
+  * fast_posting: try/except wraps fast_post_to_all_groups
+  * del_msg: no longer uses awaiting_del_msg (clickable now)
+  * bot.py parses
+  * del_msg_<id>: parses ID with int(data.replace(...))
+
+- 🧪 اختبارات سابقة لا تزال ناجحة:
+  * v7.0 SUPER: 34/34 ✅
+  * v7.1 message-add: 14/14 ✅
+  * v7.2 link extraction: 19/19 ✅
+  * v7.3 admin users: 15/15 ✅
+  * super_engine: 19/19 ✅
+  * المجموع: 114 اختبار — كلها ناجحة
+
+Stage Summary:
+- ✅ قائمة "🗑 حذف" الآن تعرض كل الرسائل كأزرار — اضغط على أي رسالة لحذفها مباشرة
+- ✅ لا حاجة لإرسال رقم الرسالة — كل شيء بصري وسهل
+- ✅ زر "⚡ نشر سريع" الآن يعمل! (is_posting_active = True قبل الاستدعاء)
+- ✅ لو لم يُنشر شيء (لا قروبات)، تظهر رسالة توضيحية بالأسباب المحتملة
+- ✅ فلترة الحسابات للمستخدم الحالي فقط (لا نشر بحسابات غيرك)

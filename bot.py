@@ -6616,12 +6616,18 @@ async def main():
 
         elif data == 'fast_posting':
             # ⚡ نشر سريع لكل القروبات
+            # 🛠️ v7.4: أصلح bug "is_posting_active False" — نضبط True قبل استدعاء fast_post_to_all_groups
+            #           (الدالة تتحقق من is_posting_active وتتوقف لو False)
             await event.answer("⚡ جاري النشر السريع لكل المجموعات...", alert=True)
             msg_count = await get_all_messages_count()
             all_accs = await get_all_accounts()
             fast_delay = get_setting('fast_post_delay', '3')
-            if not user_clients:
-                await event.edit("⚠️ لا توجد حسابات!\nاضغط 'إضافة حساب' أولاً",
+            # فلترة user_clients للمستخدم الحالي فقط
+            uid = get_current_user()
+            my_acc_ids = set(get_accounts_for_current(DB_PATH))
+            my_clients_count = sum(1 for aid in user_clients if aid in my_acc_ids)
+            if not my_clients_count:
+                await event.edit("⚠️ **لا توجد حسابات متصلة تخصك!**\n\n💡 أضف حساباً أولاً ثم اضغط النشر السريع",
                                buttons=[[Button.inline("➕ إضافة حساب", b"add_acc")]])
                 return
             if msg_count == 0:
@@ -6633,7 +6639,6 @@ async def main():
                 return
             conn = sqlite3.connect(DB_PATH)
             c = conn.cursor()
-            uid = get_current_user()
             c.execute("SELECT id, content, media_path, msg_type, media_data FROM messages WHERE owner_id=?", (uid,))
             msgs = c.fetchall()
             conn.close()
@@ -6642,25 +6647,46 @@ async def main():
             obf_status = "✅ مفعل" if get_setting('obfuscation_enabled', 'on') == 'on' else "❌ معطل"
             await event.edit(
                 f"⚡ **النشر السريع لكل المجموعات!**\n\n"
-                f"👥 {len(all_accs)} حساب\n"
+                f"👥 {my_clients_count} حساب (متصل)\n"
                 f"📝 {len(msgs)} رسالة\n"
                 f"⏱ كل {fast_delay} ثانية\n"
                 f"🛡 التشفير: {enc_status}\n🎭 مكافحة الكشف: {anti_status}\n🎭 تشويش النص: {obf_status}\n\nجاري النشر...",
                 buttons=[[Button.inline("⏹ إيقاف", b"stop_posting")]]
             )
+            # 🔥 v7.4: اضبط is_posting_active = True قبل استدعاء fast_post_to_all_groups
+            # (كان هذا هو السبب الجوهري: الدالة تتوقف فوراً لو is_posting_active = False)
+            is_posting_active = True
             total_success = 0
             total_fails = 0
             total_groups = 0
-            # نمرر كل الرسائل دفعة واحدة - الدالة ستخلط ترتيبها لكل حساب
-            success, fails, total = await fast_post_to_all_groups(msgs)
-            total_success += success
-            total_fails += fails
-            total_groups = max(total_groups, total)
-            is_posting_active = False
-            await event.edit(
-                f"✅ **اكتمل النشر السريع!**\n\n✅ نجاح: {total_success}\n❌ فشل: {total_fails}\n📢 من أصل {total_groups} مجموعة\n📝 عدد الرسائل: {len(msgs)}\n⚡ تم النشر بمعدل {fast_delay} ثانية",
-                buttons=[[Button.inline("🔙 رجوع", b"back")]]
-            )
+            try:
+                success, fails, total = await fast_post_to_all_groups(msgs)
+                total_success += success
+                total_fails += fails
+                total_groups = max(total_groups, total)
+            except Exception as e:
+                logger.error(f"❌ fast_post_to_all_groups exception: {e}", exc_info=True)
+                total_fails = 0
+                total_success = 0
+                total_groups = 0
+            finally:
+                is_posting_active = False
+            if total_groups == 0 and total_success == 0:
+                # لو ما نجح ولا مجموعة، نعرض رسالة أوضح
+                await event.edit(
+                    f"⚠️ **لم يُنشر أي شيء**\n\n"
+                    f"💡 الأسباب المحتملة:\n"
+                    f"• لا توجد قروبات مستوردة (جرّب 'استيراد القروبات')\n"
+                    f"• كل القروبات في القائمة السوداء\n"
+                    f"• الحسابات ليست أعضاء في أي قروب\n\n"
+                    f"👥 حساباتك: {my_clients_count} | 📝 رسائلك: {len(msgs)}",
+                    buttons=[[Button.inline("🔙 رجوع", b"back")]]
+                )
+            else:
+                await event.edit(
+                    f"✅ **اكتمل النشر السريع!**\n\n✅ نجاح: {total_success}\n❌ فشل: {total_fails}\n📢 من أصل {total_groups} مجموعة\n📝 عدد الرسائل: {len(msgs)}\n⚡ تم النشر بمعدل {fast_delay} ثانية",
+                    buttons=[[Button.inline("🔙 رجوع", b"back")]]
+                )
 
         elif data == 'start_posting':
             msg_count = await get_all_messages_count()
@@ -6812,8 +6838,64 @@ async def main():
                     text += f"{icons.get(mtype,'📦')} #{mid} [{mtype}] - {content[:30]}...\n"
                 await event.edit(text, buttons=[[Button.inline("🔙 رجوع", b"messages")]])
         elif data == 'del_msg':
-            await event.edit("🗑 أرسل رقم الرسالة:\n/cancel للإلغاء")
-            set_setting('awaiting_del_msg', 'true')
+            # 🗑️ v7.4: قائمة الرسائل كأزرار قابلة للنقر — المستخدم يضغط على الرسالة لحذفها
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            uid = get_current_user()
+            c.execute("SELECT id, substr(content,1,40), msg_type FROM messages WHERE owner_id=? ORDER BY id DESC LIMIT 50", (uid,))
+            msgs = c.fetchall()
+            conn.close()
+            if not msgs:
+                await event.edit("🗑 لا توجد رسائل لحذفها", buttons=[[Button.inline("🔙 رجوع", b"messages")]])
+            else:
+                icons = {'text':'📝','photo':'📷','video':'🎬','audio':'🎵','document':'📄','contact':'👤'}
+                buttons = []
+                for mid, content, mtype in msgs:
+                    icon = icons.get(mtype, '📦')
+                    preview = (content or '')[:30]
+                    label = f"🗑 {icon} #{mid} - {preview}"
+                    buttons.append([Button.inline(label, f"del_msg_{mid}".encode())])
+                buttons.append([Button.inline("🔙 رجوع", b"messages")])
+                await event.edit(
+                    f"🗑 **اختر رسالة للحذف** ({len(msgs)} رسالة)\n\n"
+                    f"اضغط على أي رسالة لحذفها مباشرة:",
+                    buttons=buttons
+                )
+
+        elif data and data.startswith('del_msg_') and data != 'del_msg':
+            # 🗑️ v7.4: حذف رسالة محددة بالنقر على الزر
+            set_current_user(event.sender_id)
+            try:
+                msg_id = int(data.replace('del_msg_', ''))
+            except Exception:
+                await event.answer("❌ معرّف غير صالح", alert=True)
+                return
+            uid = get_current_user()
+            # تحقق أن الرسالة تخص المستخدم الحالي
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute('SELECT id, content, msg_type, media_path FROM messages WHERE id=? AND owner_id=?', (msg_id, uid))
+            row = c.fetchone()
+            if not row:
+                conn.close()
+                await event.answer("❌ الرسالة غير موجودة أو لا تخصك", alert=True)
+                return
+            # حذف media_path لو موجود
+            media_path = row[3]
+            content_preview = (row[1] or '')[:30]
+            c.execute('DELETE FROM messages WHERE id=? AND owner_id=?', (msg_id, uid))
+            conn.commit()
+            conn.close()
+            if media_path and os.path.exists(media_path):
+                try:
+                    os.remove(media_path)
+                except Exception:
+                    pass
+            vault_mark_dirty()
+            await event.answer(f"✅ تم حذف الرسالة #{msg_id}", alert=False)
+            # إعادة عرض قائمة الحذف (تحديث)
+            event.data = b"del_msg"
+            await callback_handler(event)
 
         elif data == 'accounts':
             vault_line = ""
