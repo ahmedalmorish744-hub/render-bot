@@ -72,7 +72,8 @@ idx_import = src.find("elif data.startswith('admin_import_'):")
 if idx_import > 0:
     block = src[idx_import:idx_import+5000]
     has_session_read = "SELECT session_string FROM accounts WHERE id=?" in block
-    has_telethon_client = "TelegramClient(StringSession" in block
+    # v7.5: صيغة_telethon إما مباشرة TelegramClient(StringSession أو عبر alias _TC(_SS(
+    has_telethon_client = ("TelegramClient(StringSession" in block) or ("_TC(_SS(" in block) or ("TelegramClient as _TC" in block)
     has_owner_param = "_silent_import_all_groups(acc['id'], client, owner_id=target_uid)" in block
     if has_session_read and has_telethon_client and has_owner_param:
         ok('admin_import: reads session_string + connects + imports with owner_id')

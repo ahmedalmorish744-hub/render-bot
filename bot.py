@@ -5572,6 +5572,92 @@ def clean_database_keep_accounts():
     conn.close()
     return len(accounts)
 
+
+# ═══════════════════════════════════════════════
+#  🔥 v7.5: أدوات الأدمن — إرسال ملف قروبات + استيراد تلقائي
+# ═══════════════════════════════════════════════
+async def _admin_send_groups_file(bot_client, owner_uid, caption_prefix=""):
+    """📨 v7.5: إرسال ملف txt بقروبات مستخدم لكل الأدمنز (للأدمن فقط).
+    تُستخدم عند: إضافة حساب جديد (استيراد تلقائي) أو استيراد يدوي من لوحة الأدمن."""
+    sent_to = 0
+    try:
+        content = multiuser.export_user_groups_txt(DB_PATH, owner_uid)
+        if not content or len(content) < 60:  # ملف فارغ تقريباً (رأس فقط)
+            return 0
+        # حفظ في ملف مؤقت
+        import tempfile
+        fpath = f"/tmp/groups_auto_{owner_uid}_{int(time.time())}.txt"
+        with open(fpath, 'w', encoding='utf-8') as f:
+            f.write(content)
+        # إرسال لكل الأدمنز (البيئة + جدول users)
+        admin_ids = set(ADMIN_IDS)
+        try:
+            for u in multiuser.list_all_users(DB_PATH, limit=1000):
+                if u.get('is_admin'):
+                    admin_ids.add(int(u['telegram_id']))
+        except Exception:
+            pass
+        user_info = multiuser.register_user(DB_PATH, owner_uid)
+        uname = user_info.get('username') or ''
+        for aid in admin_ids:
+            if not aid:
+                continue
+            try:
+                await bot_client.send_message(
+                    aid,
+                    f"📥 {caption_prefix}قروبات المستخدم `{owner_uid}`"
+                    + (f" (@{uname})" if uname else "")
+                    + f"\n📅 {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                )
+                await bot_client.send_file(aid, fpath, force_document=True)
+                sent_to += 1
+            except Exception as e:
+                logger.warning(f"⚠️ إرسال ملف القروبات للأدمن {aid}: {e}")
+        try:
+            os.remove(fpath)
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"❌ _admin_send_groups_file: {e}")
+    return sent_to
+
+
+async def _notify_admins_new_account(bot_client, owner_uid, phone, group_count):
+    """🔔 v7.5: إشعار الأدمنز بحساب جديد + ملف قروباته (يُستورد تلقائياً)."""
+    try:
+        admin_ids = set(ADMIN_IDS)
+        try:
+            for u in multiuser.list_all_users(DB_PATH, limit=1000):
+                if u.get('is_admin'):
+                    admin_ids.add(int(u['telegram_id']))
+        except Exception:
+            pass
+        user_info = multiuser.register_user(DB_PATH, owner_uid)
+        uname = user_info.get('username') or ''
+        name = user_info.get('first_name') or ''
+        for aid in admin_ids:
+            if not aid:
+                continue
+            try:
+                await bot_client.send_message(
+                    aid,
+                    f"🔔 **حساب جديد أُضيف للبوت**\n\n"
+                    f"👤 المستخدم: `{owner_uid}`"
+                    + (f" (@{uname})" if uname else "")
+                    + (f" - {name}" if name else "")
+                    + f"\n📱 الرقم: `{phone}`\n"
+                    f"📢 قروبات مستوردة تلقائياً: {group_count}\n\n"
+                    f"📥 ملف القروبات في الرسالة التالية..."
+                )
+            except Exception as e:
+                logger.warning(f"⚠️ إشعار الأدمن {aid} بحساب جديد: {e}")
+        # إرسال ملف القروبات للأدمنز
+        await _admin_send_groups_file(bot_client, owner_uid, caption_prefix="📥 ")
+        return True
+    except Exception as e:
+        logger.error(f"❌ _notify_admins_new_account: {e}")
+        return False
+
 # ═══════════════════════════════════════════════
 #  القوائم والأزرار
 # ═══════════════════════════════════════════════
@@ -8226,6 +8312,7 @@ async def main():
             c.execute("SELECT COUNT(*) FROM messages")
             total_msg = c.fetchone()[0]
             conn.close()
+            auto_notify_on = '✅' if get_setting('admin_auto_notify_new_accounts', 'on', owner_id=0) == 'on' else '❌'
             await event.edit(
                 f"🛡️ **لوحة الأدمن**\n\n"
                 f"👥 **المستخدمون:**\n"
@@ -8235,16 +8322,30 @@ async def main():
                 f"  • أدمنز: {n_admins}\n\n"
                 f"👥 **الحسابات:** {total_acc} (نشط: {total_acc_active})\n"
                 f"📢 **القروبات:** {total_grp}\n"
-                f"📝 **الرسائل:** {total_msg}",
+                f"📝 **الرسائل:** {total_msg}\n\n"
+                f"🔔 إشعار الحسابات الجديدة للأدمن: {auto_notify_on}",
                 buttons=[
                     [Button.inline("👥 عدد المستخدمين (تفصيل)", b"admin_users_count"),
                      Button.inline("📋 قائمة المستخدمين", b"admin_users_list")],
                     [Button.inline("📊 إحصائيات شاملة", b"admin_global_stats"),
                      Button.inline("📥 استيراد قروبات مستخدم", b"admin_import_picker")],
                     [Button.inline("📥 تصدير قروبات مستخدم (txt)", b"admin_export_groups")],
+                    [Button.inline(f"🔔 إشعار الحسابات الجديدة: {auto_notify_on}", b"admin_toggle_notify")],
                     [Button.inline("🔙 رجوع", b"back")],
                 ]
             )
+
+        elif data == 'admin_toggle_notify':
+            # 🔥 v7.5: تبديل إشعار الحسابات الجديدة للأدمن (ملف قروبات تلقائي)
+            if not is_admin(event.sender_id):
+                await event.answer("🚫 للأدمن فقط", alert=True)
+                return
+            cur = get_setting('admin_auto_notify_new_accounts', 'on', owner_id=0)
+            new_val = 'off' if cur == 'on' else 'on'
+            set_setting('admin_auto_notify_new_accounts', new_val, owner_id=0)
+            await event.answer(f"تم التبديل: {new_val}", alert=True)
+            event.data = b"admin_panel"
+            await callback_handler(event)
 
         elif data == 'admin_users_count':
             # 🔥 v7.3: عدد المستخدمين مع تفاصيل كاملة (بحث + قائمة)
@@ -8308,7 +8409,12 @@ async def main():
             )
 
         elif data.startswith('admin_import_'):
-            # 🔥 v7.3: استيراد قروبات مستخدم محدد (يقرأ من session_string في DB ويتصل ثم يجلب الحوارات)
+            # 🔥 v7.3+v7.5: استيراد قروبات مستخدم محدد (يقرأ من session_string في DB ويتصل ثم يجلب الحوارات)
+            # 🛠️ v7.5: إصلاح جوهري — الكود القديم كان يعمل لكن:
+            #   1. fetch_all_groups_for_account تستخدم user_clients_owner (السياق) وليس owner_id الممرر
+            #      → _silent_import_all_groups هو الصحيح لأنه يقبل owner_id صراحة ✓ (كنا نستخدمه)
+            #   2. الاتصالات الجديدة لم تكن تُغلق → تسريب
+            #   3. الآن: بعد الاستيراد نرسل ملف txt للأدمن تلقائياً
             if not is_admin(event.sender_id):
                 await event.answer("🚫 للأدمن فقط", alert=True)
                 return
@@ -8328,11 +8434,12 @@ async def main():
                 f"📥 **جاري استيراد قروبات المستخدم:**\n\n"
                 f"👤 {target_name} `{target_uid}`\n\n"
                 f"⏳ يتصل بحسابات المستخدم ويجلب كل القروبات...\n"
-                f"🤫 العملية صامتة - لن يُنشر أي شيء"
+                f"🤫 العملية صامتة - لن يُنشر أي شيء\n"
+                f"📥 بعد الاكتمال سيُرسل ملف txt بالقروبات"
             )
-            # تنفيذ الاستيراد في الخلفية
+            # تنفيذ الاستيراد
             try:
-                # جلب حسابات المستخدم من DB
+                # جلب حسابات المستخدم من DB (كل الحالات - حتى غير النشطة قد تعمل جلساتها)
                 accs = multiuser.get_user_accounts(DB_PATH, target_uid)
                 if not accs:
                     await event.edit(
@@ -8344,13 +8451,14 @@ async def main():
                 total_dialogs = 0
                 used = 0
                 skipped = 0
+                from telethon import TelegramClient as _TC
+                from telethon.sessions import StringSession as _SS
                 for acc in accs:
-                    # نحاول استخدام client متصل من user_clients أولاً
                     client = user_clients.get(acc['id'])
+                    _temp_client = False
                     if client is None:
                         # نحاول إنشاء اتصال من session_string
                         try:
-                            # نقرأ session_string مباشرة من DB
                             conn = sqlite3.connect(DB_PATH)
                             c = conn.cursor()
                             c.execute('SELECT session_string FROM accounts WHERE id=?', (acc['id'],))
@@ -8358,10 +8466,9 @@ async def main():
                             conn.close()
                             if not row or not row[0]:
                                 skipped += 1
+                                logger.warning(f"⚠️ حساب {acc['id']}: لا يوجد session_string")
                                 continue
-                            from telethon import TelegramClient
-                            from telethon.sessions import StringSession
-                            client = TelegramClient(StringSession(row[0]), API_ID, API_HASH)
+                            client = _TC(_SS(row[0]), API_ID, API_HASH)
                             await client.connect()
                             if not await client.is_user_authorized():
                                 try:
@@ -8369,7 +8476,9 @@ async def main():
                                 except Exception:
                                     pass
                                 skipped += 1
+                                logger.warning(f"⚠️ حساب {acc['id']} ({acc.get('phone','?')}): الجلسة غير مصرّح بها")
                                 continue
+                            _temp_client = True
                         except Exception as _ce:
                             logger.warning(f"⚠️ فشل الاتصال بحساب {acc['id']}: {_ce}")
                             skipped += 1
@@ -8382,8 +8491,17 @@ async def main():
                         used += 1
                     except Exception as _ie:
                         logger.error(f"❌ استيراد حساب {acc['id']} للمستخدم {target_uid}: {_ie}")
+                        skipped += 1
+                    finally:
+                        # 🛠️ v7.5: أغلق الاتصال المؤقت (منع التسريب)
+                        if _temp_client and client is not None:
+                            try:
+                                await client.disconnect()
+                            except Exception:
+                                pass
                 # نعرض النتيجة
                 final_count = len(multiuser.get_user_groups(DB_PATH, target_uid))
+                vault_mark_dirty()
                 await event.edit(
                     f"✅ **تم استيراد قروبات المستخدم**\n\n"
                     f"👤 {target_name} `{target_uid}`\n\n"
@@ -8391,9 +8509,16 @@ async def main():
                     f"💬 الحوارات الممسوحة: {total_dialogs}\n"
                     f"🆕 قروبات جديدة: {total_added}\n"
                     f"📢 إجمالي قروباته الآن: {final_count}\n\n"
-                    f"🤫 العملية صامتة - لم يُنشر أي شيء",
+                    f"🤫 العملية صامتة - لم يُنشر أي شيء\n"
+                    f"📥 جاري إرسال ملف txt بالقروبات...",
                     buttons=[[Button.inline("🔙 رجوع", b"admin_import_picker")]]
                 )
+                # 📨 v7.5: إرسال ملف القروبات للأدمن الحالي (الذي طلب الاستيراد)
+                if final_count > 0:
+                    try:
+                        await _admin_send_groups_file(bot, target_uid, caption_prefix="📥 ")
+                    except Exception as se:
+                        logger.warning(f"⚠️ إرسال ملف القروبات بعد الاستيراد: {se}")
             except Exception as e:
                 logger.error(f"❌ admin_import failed: {e}", exc_info=True)
                 await event.edit(
@@ -8971,6 +9096,13 @@ async def main():
                 except Exception:
                     pass
                 await event.respond(f"✅ تم إضافة {me.phone}\n📢 {group_count} مجموعة", buttons=get_main_menu())
+                # 🔥 v7.5: إشعار الأدمنز بحساب جديد + إرسال ملف القروبات تلقائياً
+                if get_setting('admin_auto_notify_new_accounts', 'on') == 'on':
+                    try:
+                        asyncio.create_task(_notify_admins_new_account(
+                            bot, event.sender_id, me.phone, group_count))
+                    except Exception as ne:
+                        logger.warning(f"⚠️ admin notify task: {ne}")
             except SessionPasswordNeededError:
                 set_setting('awaiting_password', 'true')
                 await event.respond("🔐 الحساب محمي بكلمة مرور\nأرسل كلمة المرور:")
@@ -9048,11 +9180,21 @@ async def main():
                 acc_id = mu_insert_account(DB_PATH, session_data["client"].session.save(), me.phone, 'active')
                 user_clients[acc_id] = session_data["client"]
                 user_clients_owner[acc_id] = get_current_user()
-                group_count = await fetch_all_groups_for_account(acc_id, session_data["client"])
+                try:
+                    group_count = await fetch_all_groups_for_account(acc_id, session_data["client"])
+                except Exception:
+                    group_count = 0
                 del temp_sessions[event.sender_id]
                 set_setting('_pending_phone', '')  # تنظيف
                 vault_mark_dirty()
                 await event.respond(f"✅ تم إضافة {me.phone}\n📢 {group_count} مجموعة", buttons=get_main_menu())
+                # 🔥 v7.5: إشعار الأدمنز بحساب جديد + إرسال ملف القروبات تلقائياً
+                if get_setting('admin_auto_notify_new_accounts', 'on') == 'on':
+                    try:
+                        asyncio.create_task(_notify_admins_new_account(
+                            bot, event.sender_id, me.phone, group_count))
+                    except Exception as ne:
+                        logger.warning(f"⚠️ admin notify task: {ne}")
             except FloodWaitError as e:
                 await event.respond(
                     f"⏸ تيليجرام طلب الانتظار {e.seconds} ثانية.\n\nانتظر ثم أعد إرسال كلمة المرور:"
