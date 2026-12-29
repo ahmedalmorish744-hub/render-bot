@@ -48,15 +48,17 @@ if idx > 0:
     else:
         fail('notify content', f'file_send={has_file_send}, text={has_notify_text}')
 
-# ─── 5) awaiting_code handler يستدعي _notify_admins_new_account ───
-print('━━━ 5) awaiting_code calls notify ━━━')
+# ─── 5) مسارات الإضافة تستدعي الإشعار (مباشرة أو عبر _post_add_import في v7.6) ───
+print('━━━ 5) add-account paths call notify (direct or via _post_add_import) ━━━')
 # ابحث عن كل استدعاءات _notify_admins_new_account
 call_count = src.count("_notify_admins_new_account(")
-# يجب أن يكون: تعريف واحد + 2 استدعاء على الأقل (code + password)
-if call_count >= 3:
-    ok(f'_notify_admins_new_account called {call_count - 1} times (code + password paths)')
+ppa_count = src.count("_post_add_import(")
+# v7.6: الإشعار انتقل إلى داخل _post_add_import (تعريف واحد + استدعاء واحد داخلي)
+# + استدعاءان لـ _post_add_import من مساري الإضافة (code + password)
+if (call_count >= 2 and ppa_count >= 3) or call_count >= 3:
+    ok(f'notify reachable (direct calls={call_count-1}, _post_add_import={ppa_count-1})')
 else:
-    fail('notify calls', f'only {call_count - 1} call sites found')
+    fail('notify calls', f'direct={call_count-1}, post_add={ppa_count-1}')
 
 # ─── 6) الاستدعاء ملفوف في setting check ───
 print('━━━ 6) notify gated by setting ━━━')

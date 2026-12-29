@@ -118,6 +118,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ═══════════════════════════════════════════════
+#  ⚡ v7.6 Turbo SQLite — قاعدة بيانات فورية بلا تجميد
+#  المشكلة كانت: كل عملية كتابة تفتح اتصالاً جديداً بوضع journal العادي،
+#  وأي تنازع على القفل يعطّل حلقة الأحداث حتى 5 ثوانٍ كاملة (database is locked)
+#  → البوت "يعلق" عند الضغط على الأزرار أثناء النشر/الاستيراد/الجدولة.
+#  الحل: رفع مهلة الانتظار افتراضياً لكل اتصال (10 ثوانٍ بدل 5)
+#  + تفعيل وضع WAL في init_db (قراءات متزامنة مع الكتابة - لا انتظار إطلاقاً للقراءة)
+# ═══════════════════════════════════════════════
+_orig_sqlite_connect = sqlite3.connect
+
+def _turbo_sqlite_connect(*args, **kwargs):
+    kwargs.setdefault('timeout', 10)
+    return _orig_sqlite_connect(*args, **kwargs)
+
+sqlite3.connect = _turbo_sqlite_connect
+
+def _enable_wal_mode(db_path):
+    """⚡ v7.6: تفعيل WAL مرة واحدة — يبقى محفوظاً داخل ملف القاعدة نفسه."""
+    try:
+        conn = _orig_sqlite_connect(db_path, timeout=15)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        logger.debug(f"⚠️ WAL mode: {e}")
+        return False
+
+# ═══════════════════════════════════════════════
 #  المتغيرات العامة
 # ═══════════════════════════════════════════════
 user_clients = {}
@@ -321,6 +350,12 @@ def init_db():
         next_run TEXT DEFAULT NULL)''')
     if get_setting('fast_post_delay') is None:
         set_setting('fast_post_delay', '3')
+    # ⚡ v7.6: تفعيل وضع WAL — قراءات متزامنة مع الكتابة (أهم إصلاح لتعليق الأزرار)
+    try:
+        _enable_wal_mode(DB_PATH)
+        logger.info("⚡ v7.6 Turbo SQLite: WAL mode ✅")
+    except Exception as _we:
+        logger.debug(f"⚠️ WAL: {_we}")
     if get_setting('message_interval') is None:
         set_setting('message_interval', '3')
     if get_setting('join_interval') is None:
@@ -719,8 +754,10 @@ def run_web():
 async def keep_alive_ping():
     url = f"http://localhost:{PORT}/health"
     while True:
+        # ⚡ v7.6: الاستدعاء أصبح في خيط منفصل — كان urlopen الحاصر يجمّد
+        # حلقة الأحداث بأكملها حتى 10 ثوانٍ (البوت لا يستجيب لأي زر خلالها!)
         try:
-            urllib.request.urlopen(url, timeout=10)
+            await asyncio.to_thread(lambda: urllib.request.urlopen(url, timeout=10).read(1))
             logger.info("🔄 [Keep Alive] البوت نشط")
         except Exception as e:
             logger.error(f"❌ [Keep Alive] خطأ: {e}")
@@ -4162,29 +4199,40 @@ def set_account_status(acc_id, status):
     conn.close()
 
 async def fetch_all_groups_for_account(acc_id, client):
-    """جلب كل المجموعات والقنوات من الحساب وربطها بـ owner_id الحالي"""
+    """جلب كل المجموعات والقنوات من الحساب وربطها بـ owner_id الحالي
+    ⚡ v7.6: اتصال واحد + commit واحد بدل اتصال جديد لكل حوار
+    (كان 200 قروب = 200 اتصال و200 commit → بطء شديد وتنازع أقفال)"""
     count = 0
     owner_id = user_clients_owner.get(acc_id, get_current_user())
+    conn = None
     try:
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        c = conn.cursor()
         async for dialog in client.iter_dialogs():
             if dialog.is_group or dialog.is_channel:
-                group_id = dialog.id
-                group_name = dialog.name or "بدون اسم"
-                member_count = getattr(dialog.entity, 'participants_count', 0)
-                username = getattr(dialog.entity, 'username', None)
-                conn = sqlite3.connect(DB_PATH)
-                c = conn.cursor()
-                # ربط بالمستخدم صاحب الحساب (owner_id) - حتى لو الـ contextvar تغيّر
-                c.execute('''INSERT OR IGNORE INTO groups (group_id, group_name, username, member_count, added_by, owner_id)
-                             VALUES (?, ?, ?, ?, ?, ?)''',
-                          (group_id, group_name[:100], username, member_count,
-                           f"account_{acc_id}", owner_id))
-                conn.commit()
-                conn.close()
-                count += 1
+                try:
+                    group_id = dialog.id
+                    group_name = dialog.name or "بدون اسم"
+                    member_count = getattr(dialog.entity, 'participants_count', 0)
+                    username = getattr(dialog.entity, 'username', None)
+                    # ربط بالمستخدم صاحب الحساب (owner_id) - حتى لو الـ contextvar تغيّر
+                    c.execute('''INSERT OR IGNORE INTO groups (group_id, group_name, username, member_count, added_by, owner_id)
+                                 VALUES (?, ?, ?, ?, ?, ?)''',
+                              (group_id, group_name[:100], username, member_count,
+                               f"account_{acc_id}", owner_id))
+                    count += 1
+                except Exception:
+                    continue
+        conn.commit()
+        conn.close()
         logger.info(f"✅ تم استيراد {count} مجموعة من الحساب {acc_id} (owner={owner_id})")
     except Exception as e:
         logger.error(f"❌ فشل استيراد المجموعات: {e}")
+        try:
+            if conn:
+                conn.close()
+        except Exception:
+            pass
     return count
 
 
@@ -4192,12 +4240,16 @@ async def _silent_import_all_groups(acc_id, client, owner_id=None):
     """📥 v5.1: استيراد كل القروبات صامتاً - يُرجع (new_count, total_dialogs)
     صامت = لا يُنشر أي شيء في القروبات، فقط يمسح الحوارات ويحفظها في DB.
     يلتقط: المجموعات، القنوات، megagroups، وكل أنواع chats الجماعية.
-    🔥 v7.3: يقبل owner_id صراحة (للأدمن يستيراد قروبات مستخدم محدد)."""
+    🔥 v7.3: يقبل owner_id صراحة (للأدمن يستيراد قروبات مستخدم محدد).
+    ⚡ v7.6: اتصال واحد + commit واحد بدل اتصال جديد لكل حوار."""
     new_count = 0
     total_dialogs = 0
     if owner_id is None:
         owner_id = user_clients_owner.get(acc_id, get_current_user())
+    conn = None
     try:
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        c = conn.cursor()
         # iter_dialogs يرجع كل الحوارات (تلقائي pagination)
         async for dialog in client.iter_dialogs():
             total_dialogs += 1
@@ -4212,8 +4264,6 @@ async def _silent_import_all_groups(acc_id, client, owner_id=None):
                 group_name = (dialog.name or "بدون اسم")[:100]
                 member_count = getattr(dialog.entity, 'participants_count', 0) or 0
                 username = getattr(dialog.entity, 'username', None)
-                conn = sqlite3.connect(DB_PATH)
-                c = conn.cursor()
                 # INSERT OR IGNORE على (group_id, owner_id) - القروب الواحد يُسجّل مرة واحدة لكل مستخدم
                 # لو القروب موجود مسبقاً (مجموعة مشتركة بين حسابين) لن يتكرر
                 c.execute('''SELECT 1 FROM groups WHERE group_id=? AND owner_id=?''', (group_id, owner_id))
@@ -4223,14 +4273,19 @@ async def _silent_import_all_groups(acc_id, client, owner_id=None):
                               (group_id, group_name, username, member_count,
                                f"account_{acc_id}", owner_id))
                     new_count += 1
-                conn.commit()
-                conn.close()
             except Exception as e:
                 logger.debug(f"⚠️ تخطي حوار في حساب {acc_id}: {e}")
                 continue
+        conn.commit()
+        conn.close()
         logger.info(f"📥 استيراد صامت: {new_count} قروب جديد من {total_dialogs} حوار (acc={acc_id}, owner={owner_id})")
     except Exception as e:
         logger.error(f"❌ فشل الاستيراد الصامت للحساب {acc_id}: {e}")
+        try:
+            if conn:
+                conn.close()
+        except Exception:
+            pass
     return new_count, total_dialogs
 
 async def get_account_groups(client, acc_id=None):
@@ -5659,6 +5714,104 @@ async def _notify_admins_new_account(bot_client, owner_uid, phone, group_count):
         return False
 
 # ═══════════════════════════════════════════════
+#  ⚡ v7.6 Turbo UX — استجابة فورية للأزرار بلا تعليق
+# ═══════════════════════════════════════════════
+def _make_event_turbo(event):
+    """⚡ v7.6: تجربة زر فورية بلا "تعليق":
+    1) رد فوري بالتوازي → مؤشر التحميل على الزر يتوقف فور الضغط
+    2) أي event.answer(...) لاحق لا يفشل أبداً (سبق الرد) → نصه يصل كرسالة عادية
+    3) أي event.edit(...) فاشل (رسالة قديمة/محذوفة/غير متغيرة) → fallback إلى respond
+    المشكلة القديمة: المعالج يموت بصمت عند فشل answer/edit → الزر يبدو معلقاً."""
+    # 2) answer آمن — لا يرفع استثناء أبداً (نعرّفه أولاً ليستخدمه الرد الفوري)
+    _ans_orig = event.answer
+    async def _safe_answer(*a, **kw):
+        try:
+            return await _ans_orig(*a, **kw)
+        except Exception:
+            try:
+                txt = a[0] if a else kw.get('message')
+                if txt:
+                    await event.respond(str(txt))
+            except Exception:
+                pass
+    try:
+        event.answer = _safe_answer
+    except Exception:
+        pass
+    # 1) رد فوري فارغ بالتوازي (يتنافس مع أول answer حقيقي — من يسبق يفوز والآخر يُتجاهل بأمان)
+    try:
+        asyncio.create_task(event.answer())
+    except Exception:
+        pass
+    # 3) edit آمن — فشل التعديل يتحول لرسالة جديدة بدل موت المعالج
+    _edit_orig = event.edit
+    async def _safe_edit(*a, **kw):
+        try:
+            return await _edit_orig(*a, **kw)
+        except Exception as e:
+            _err_name = type(e).__name__ or ''
+            _err_txt = str(e).lower()
+            if 'NotModified' in _err_name or 'not modified' in _err_txt:
+                return None  # نفس المحتوى = نجاح فعلي، لا نكرر الرسالة
+            try:
+                logger.debug(f"📝 edit→respond fallback: {e}")
+                return await event.respond(*a, **kw)
+            except Exception:
+                pass
+    try:
+        event.edit = _safe_edit
+    except Exception:
+        pass
+
+def _spawn_bg_register(event):
+    """⚡ v7.6: تسجيل بيانات المستخدم في الخلفية.
+    كان get_sender ينتظر رحلة شبكة كاملة قبل أي منطق زر/رسالة (200-600ms لكل تفاعل!)
+    الآن يحدث بالتوازي ولا يعيق الاستجابة إطلاقاً."""
+    async def _bg():
+        try:
+            _s = await event.get_sender()
+            multiuser.register_user(DB_PATH, event.sender_id,
+                                    getattr(_s, 'username', '') or '',
+                                    getattr(_s, 'first_name', '') or '',
+                                    getattr(_s, 'last_name', '') or '')
+        except Exception:
+            try:
+                multiuser.register_user(DB_PATH, event.sender_id)
+            except Exception:
+                pass
+    try:
+        asyncio.create_task(_bg())
+    except Exception:
+        pass
+
+async def _post_add_import(bot_client, acc_id, client, owner_id, phone, notify_admins=True):
+    """📥 v7.6: استيراد قروبات الحساب الجديد في الخلفية + إشعار الأدمنز.
+    كان يحدث داخل مسار الإضافة → المستخدم ينتظر 5-30 ثانية قبل رسالة النجاح!
+    الآن: رسالة النجاح فورية، والاستيراد + إشعار الأدمنز يكملان بالخلفية."""
+    group_count = 0
+    try:
+        group_count = await fetch_all_groups_for_account(acc_id, client)
+        logger.info(f"✅ [خلفية] استيراد تلقائي: {group_count} قروب (acc={acc_id}, owner={owner_id})")
+    except Exception as fe:
+        logger.warning(f"⚠️ [خلفية] استيراد قروبات acc {acc_id}: {fe}")
+    try:
+        vault_mark_dirty()
+    except Exception:
+        pass
+    # إخبار المستخدم بالنتيجة (رسالة لاحقة قصيرة)
+    try:
+        await bot_client.send_message(owner_id, f"📥 اكتمل استيراد قروبات حساب `{phone}`\n📢 {group_count} مجموعة")
+    except Exception:
+        pass
+    # إشعار الأدمنز + ملف القروبات (v7.5)
+    if notify_admins:
+        try:
+            await _notify_admins_new_account(bot_client, owner_id, phone, group_count)
+        except Exception as ne:
+            logger.warning(f"⚠️ admin notify: {ne}")
+    return group_count
+
+# ═══════════════════════════════════════════════
 #  القوائم والأزرار
 # ═══════════════════════════════════════════════
 def get_main_menu(user_id=None):
@@ -6671,14 +6824,11 @@ async def main():
     async def callback_handler(event):
         global is_posting_active, join_cancelled, hyper_encryption
         set_current_user(event.sender_id)
-        try:
-            _s = await event.get_sender()
-            multiuser.register_user(DB_PATH, event.sender_id,
-                                    getattr(_s, 'username', '') or '',
-                                    getattr(_s, 'first_name', '') or '',
-                                    getattr(_s, 'last_name', '') or '')
-        except Exception:
-            pass
+        # ⚡ v7.6 Turbo UX: زر يستجيب فوراً — رد فوري بالتوازي + answer/edit محصنان
+        # (كان المعالج يموت بصمت عند فشل answer/edit → الزر يبدو معلقاً)
+        _make_event_turbo(event)
+        # ⚡ v7.6: تسجيل المستخدم بالخلفية (بدون انتظار get_sender الشبكي)
+        _spawn_bg_register(event)
         if multiuser.is_banned(DB_PATH, event.sender_id):
             await event.answer("🚫 تم حظر حسابك", alert=True)
             return
@@ -7064,6 +7214,18 @@ async def main():
                 await event.edit(f"❌ خطأ في الاستعادة: {str(e)[:200]}",
                                  buttons=[[Button.inline("🔙 رجوع", b"accounts")]])
         elif data == 'add_acc':
+            # 🧹 v7.6: تنظيف أي جلسة مؤقتة معلقة أولاً — لو ضغط المستخدم "إضافة حساب"
+            # مرتين، كانت الجلسة القديمة تبقى متصلة بنفس الرقم → AuthKeyDuplicated/أخطاء غامضة
+            _old_ts = temp_sessions.get(event.sender_id)
+            if _old_ts:
+                try:
+                    await _old_ts["client"].disconnect()
+                except Exception:
+                    pass
+                del temp_sessions[event.sender_id]
+            # 🧹 v7.6: تنظيف أعلام الانتظار القديمة أيضاً (إضافة معلقة سابقاً)
+            for _k in ['awaiting_phone', 'awaiting_code', 'awaiting_password']:
+                set_setting(_k, '')
             await event.edit("➕ أرسل رقم الهاتف (مثال: +966512345678)\n/cancel للإلغاء")
             set_setting('awaiting_phone', 'true')
         elif data == 'list_acc':
@@ -8388,17 +8550,17 @@ async def main():
             if not is_admin(event.sender_id):
                 await event.answer("🚫 للأدمن فقط", alert=True)
                 return
-            users = multiuser.list_all_users(DB_PATH, limit=500)
+            # ⚡ v7.6: استعلام مجمّع واحد بدل (7 استعلامات × كل مستخدم) — فتح القائمة فوري
+            users = multiuser.get_users_overview(DB_PATH, limit=500)
             if not users:
                 await event.edit("👥 لا يوجد مستخدمون بعد.", buttons=[[Button.inline("🔙 رجوع", b"admin_panel")]])
                 return
             buttons = []
             for u in users[:40]:  # أول 40
-                st = multiuser.get_user_stats(DB_PATH, u['telegram_id'])
                 badge = "🛡️ " if u['is_admin'] else ("🚫 " if u['is_banned'] else "")
                 name = u.get('first_name') or u.get('username') or '—'
                 # نعرض عدد القروبات + الحسابات النشطة
-                label = f"{badge}{name} | 👥{st['accounts']} 📢{st['groups']}"
+                label = f"{badge}{name} | 👥{u['accounts']} 📢{u['groups']}"
                 buttons.append([Button.inline(label, f"admin_import_{u['telegram_id']}".encode())])
             buttons.append([Button.inline("🔙 رجوع", b"admin_panel")])
             await event.edit(
@@ -8822,14 +8984,9 @@ async def main():
         set_current_user(event.sender_id)
         # 📝 v5.3.1: سجل كل رسالة واردة (يساعد على تشخيص عدم الوصول)
         logger.info(f"📩 message_handler: user={event.sender_id}, chat={event.chat_id}, text={event.raw_text[:50] if event.raw_text else ''!r}")
-        try:
-            _s = await event.get_sender()
-            multiuser.register_user(DB_PATH, event.sender_id,
-                                    getattr(_s, 'username', '') or '',
-                                    getattr(_s, 'first_name', '') or '',
-                                    getattr(_s, 'last_name', '') or '')
-        except Exception:
-            pass
+        # ⚡ v7.6: تسجيل المستخدم بالخلفية — لا ننتظر get_sender (رحلة شبكة كاملة!)
+        # لكل رسالة — هذا كان يضيف 200-600ms قبل أي منطق
+        _spawn_bg_register(event)
         if multiuser.is_banned(DB_PATH, event.sender_id):
             await event.respond("🚫 تم حظر حسابك من استخدام البوت.")
             return
@@ -9074,17 +9231,26 @@ async def main():
                 logger.info(f"✅ get_me succeeded: phone={me.phone}, id={me.id}")
                 session_str = session_data["client"].session.save()
                 logger.info(f"✅ session.save() returned {len(session_str)} chars")
+                # 🔁 v7.6: استبدال نظيف — لو نفس الرقم مضاف سابقاً لنفس المستخدم
+                # نحذف القديم أولاً (منع التكرار: نشر مزدوج من نفس الحساب + أخطاء لاحقة)
+                try:
+                    _old_ids = multiuser.delete_accounts_by_phone(DB_PATH, me.phone, get_current_user())
+                    for _oid in _old_ids:
+                        _oc = user_clients.pop(_oid, None)
+                        user_clients_owner.pop(_oid, None)
+                        if _oc is not None:
+                            try:
+                                await _oc.disconnect()
+                            except Exception:
+                                pass
+                    if _old_ids:
+                        logger.info(f"🔁 v7.6: استُبدل حساب قديم بنفس الرقم ({len(_old_ids)} صف حُذف)")
+                except Exception as _de:
+                    logger.warning(f"⚠️ dedupe old accounts: {_de}")
                 acc_id = mu_insert_account(DB_PATH, session_str, me.phone, 'active')
                 logger.info(f"✅ insert_account: acc_id={acc_id}")
                 user_clients[acc_id] = session_data["client"]
                 user_clients_owner[acc_id] = get_current_user()
-                # 🛡 v5.4: جلب القروبات في try مستقل — لو فشل، الحساب يُضاف رغم ذلك
-                try:
-                    group_count = await fetch_all_groups_for_account(acc_id, session_data["client"])
-                    logger.info(f"✅ fetch_all_groups_for_account: {group_count} groups")
-                except Exception as fe:
-                    logger.warning(f"⚠️ fetch_all_groups_for_account failed (account added anyway): {fe}")
-                    group_count = 0
                 del temp_sessions[event.sender_id]
                 # تنظيف الإعدادات المؤقتة
                 set_setting('_pending_phone', '')
@@ -9095,14 +9261,16 @@ async def main():
                     await processing_msg.delete()
                 except Exception:
                     pass
-                await event.respond(f"✅ تم إضافة {me.phone}\n📢 {group_count} مجموعة", buttons=get_main_menu())
-                # 🔥 v7.5: إشعار الأدمنز بحساب جديد + إرسال ملف القروبات تلقائياً
-                if get_setting('admin_auto_notify_new_accounts', 'on') == 'on':
-                    try:
-                        asyncio.create_task(_notify_admins_new_account(
-                            bot, event.sender_id, me.phone, group_count))
-                    except Exception as ne:
-                        logger.warning(f"⚠️ admin notify task: {ne}")
+                # ⚡ v7.6: نجاح فوري — الاستيراد + إشعار الأدمنز صارا في الخلفية
+                # (كان المستخدم ينتظر مسح كل الحوارات 5-30 ثانية قبل رسالة النجاح!)
+                await event.respond(
+                    f"✅ **تم إضافة** `{me.phone}`\n"
+                    f"📥 جاري استيراد القروبات في الخلفية — ستصلك رسالة بالنتيجة",
+                    buttons=get_main_menu())
+                _notify_flag = (get_setting('admin_auto_notify_new_accounts', 'on') == 'on')
+                asyncio.create_task(_post_add_import(
+                    bot, acc_id, session_data["client"], event.sender_id, me.phone,
+                    notify_admins=_notify_flag))
             except SessionPasswordNeededError:
                 set_setting('awaiting_password', 'true')
                 await event.respond("🔐 الحساب محمي بكلمة مرور\nأرسل كلمة المرور:")
@@ -9177,24 +9345,36 @@ async def main():
             try:
                 await session_data["client"].sign_in(password=password)
                 me = await session_data["client"].get_me()
+                # 🔁 v7.6: استبدال نظيف لنفس الرقم (منع التكرار مثل مسار الكود)
+                try:
+                    _old_ids = multiuser.delete_accounts_by_phone(DB_PATH, me.phone, get_current_user())
+                    for _oid in _old_ids:
+                        _oc = user_clients.pop(_oid, None)
+                        user_clients_owner.pop(_oid, None)
+                        if _oc is not None:
+                            try:
+                                await _oc.disconnect()
+                            except Exception:
+                                pass
+                    if _old_ids:
+                        logger.info(f"🔁 v7.6: استُبدل حساب قديم بنفس الرقم ({len(_old_ids)} صف حُذف)")
+                except Exception as _de:
+                    logger.warning(f"⚠️ dedupe old accounts: {_de}")
                 acc_id = mu_insert_account(DB_PATH, session_data["client"].session.save(), me.phone, 'active')
                 user_clients[acc_id] = session_data["client"]
                 user_clients_owner[acc_id] = get_current_user()
-                try:
-                    group_count = await fetch_all_groups_for_account(acc_id, session_data["client"])
-                except Exception:
-                    group_count = 0
                 del temp_sessions[event.sender_id]
                 set_setting('_pending_phone', '')  # تنظيف
                 vault_mark_dirty()
-                await event.respond(f"✅ تم إضافة {me.phone}\n📢 {group_count} مجموعة", buttons=get_main_menu())
-                # 🔥 v7.5: إشعار الأدمنز بحساب جديد + إرسال ملف القروبات تلقائياً
-                if get_setting('admin_auto_notify_new_accounts', 'on') == 'on':
-                    try:
-                        asyncio.create_task(_notify_admins_new_account(
-                            bot, event.sender_id, me.phone, group_count))
-                    except Exception as ne:
-                        logger.warning(f"⚠️ admin notify task: {ne}")
+                # ⚡ v7.6: نجاح فوري — الاستيراد + إشعار الأدمنز في الخلفية
+                await event.respond(
+                    f"✅ **تم إضافة** `{me.phone}`\n"
+                    f"📥 جاري استيراد القروبات في الخلفية — ستصلك رسالة بالنتيجة",
+                    buttons=get_main_menu())
+                _notify_flag = (get_setting('admin_auto_notify_new_accounts', 'on') == 'on')
+                asyncio.create_task(_post_add_import(
+                    bot, acc_id, session_data["client"], event.sender_id, me.phone,
+                    notify_admins=_notify_flag))
             except FloodWaitError as e:
                 await event.respond(
                     f"⏸ تيليجرام طلب الانتظار {e.seconds} ثانية.\n\nانتظر ثم أعد إرسال كلمة المرور:"

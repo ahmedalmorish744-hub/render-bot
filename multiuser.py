@@ -406,6 +406,66 @@ def insert_account(db_path: str, session_string: str, phone: str, status: str = 
     return acc_id
 
 
+def delete_accounts_by_phone(db_path: str, phone: str, owner_uid=None) -> list:
+    """🔁 v7.6: حذف كل صفوف نفس الرقم لنفس المستخدم (قبل إعادة إضافته).
+    يمنع تكرار الحساب → نشر مزدوج من نفس الحساب + أخطاء لاحقة.
+    يُرجع قائمة معرفات الصفوف المحذوفة (لتنظيف الاتصالات في الذاكرة)."""
+    uid = owner_uid if owner_uid is not None else get_current_user()
+    conn = sqlite3.connect(db_path, timeout=15)
+    c = conn.cursor()
+    try:
+        c.execute('SELECT id FROM accounts WHERE phone=? AND owner_id=?', (phone, uid))
+        rows = c.fetchall() or []
+    except Exception:
+        rows = []
+    if rows:
+        try:
+            c.execute('DELETE FROM accounts WHERE phone=? AND owner_id=?', (phone, uid))
+            conn.commit()
+        except Exception:
+            pass
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def get_users_overview(db_path: str, limit: int = 500) -> list:
+    """⚡ v7.6: نظرة سريعة لكل المستخدمين بثلاث استعلامات مجمعة فقط
+    (كان admin_import_picker ينفّذ 7 استعلامات × عدد المستخدمين = مئات!)
+    يُرجع قائمة dicts: telegram_id/username/first_name/is_banned/is_admin/accounts/groups"""
+    conn = sqlite3.connect(db_path, timeout=15)
+    c = conn.cursor()
+    try:
+        c.execute('''SELECT telegram_id, username, first_name, is_banned, is_admin
+                     FROM users ORDER BY joined_at DESC LIMIT ?''', (limit,))
+        users = []
+        for r in c.fetchall():
+            users.append({
+                'telegram_id': r[0], 'username': (r[1] or ''),
+                'first_name': (r[2] or ''),
+                'is_banned': bool(r[3]), 'is_admin': bool(r[4]),
+                'accounts': 0, 'groups': 0
+            })
+        # 3 استعلامات مجمعة بدل N×7
+        try:
+            c.execute('SELECT owner_id, COUNT(*) FROM accounts GROUP BY owner_id')
+            acc_map = {row[0]: row[1] for row in c.fetchall()}
+            c.execute('SELECT owner_id, COUNT(*) FROM groups GROUP BY owner_id')
+            grp_map = {row[0]: row[1] for row in c.fetchall()}
+        except Exception:
+            acc_map, grp_map = {}, {}
+        for u in users:
+            u['accounts'] = acc_map.get(u['telegram_id'], 0)
+            u['groups'] = grp_map.get(u['telegram_id'], 0)
+        conn.close()
+        return users
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return []
+
+
 def insert_group(db_path: str, group_id: int, group_name: str,
                  username: str = None, member_count: int = 0,
                  added_by: str = '') -> None:
